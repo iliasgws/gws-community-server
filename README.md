@@ -11,6 +11,10 @@ l'API Boti de l'école. Il héberge les contributions des parents et élèves :
   signalement.
 - **Signalements d'abus** — signaler un contenu (devoir, problème, correction)
   pour qu'un modérateur le retire.
+- **Événements communautaires** — réunions, sorties, conseils de classe…
+  liste **publique** (comme les devoirs) filtrable par catégorie et par date.
+- **Relais de décisions JEV** — `POST /ia/decisions` transmet une demande au
+  service `iajev.com` avec la clé `JEV_API_KEY` du serveur (voir plus bas).
 
 ## Authentification : jeton de mots
 
@@ -37,8 +41,8 @@ Authorization: Bearer eagle-smell-bootlace-hypnoses-saddlebag-bunkhouse
 Le serveur ne reçoit jamais de nom ; les lectures sont publiques.
 
 Les jetons d'auteur ne figurent jamais dans une réponse : `GET /devoirs`,
-`GET /edt/problemes`, `GET /edt/corrections`, `POST /devoirs` et
-`POST /devoirs/{id}/vote` renvoient leurs contenus sans champ `auteur`, ce
+`GET /edt/problemes`, `GET /edt/corrections`, `GET /evenements`, `POST /devoirs`,
+`POST /devoirs/{id}/vote` et `POST /evenements` renvoient leurs contenus sans champ `auteur`, ce
 qui empêche d'identifier (ou de deviner) un compte à partir des listes
 publiques. À la place, chaque contenu porte **`auteurId`** : un identifiant
 pseudonyme stable, obtenu par empreinte tronquée du jeton, qui permet de
@@ -55,8 +59,9 @@ La suppression est **physique** : la ligne quitte la base, ses votes et ses
 signalements compris.
 
 - `DELETE /devoirs/{id}`, `DELETE /edt/problemes/{id}`,
-  `DELETE /edt/corrections/{id}` — réservés à **l'auteur du jeton**, ou au
-  jeton de modération (`GWS_ADMIN_TOKEN`) qui supprime n'importe quel contenu.
+  `DELETE /edt/corrections/{id}`, `DELETE /evenements/{id}` — réservés à
+  **l'auteur du jeton**, ou au jeton de modération (`GWS_ADMIN_TOKEN`) qui
+  supprime n'importe quel contenu.
 - `DELETE /compte` — **révoque le jeton** : il ne peut plus rien écrire (ni se
   supprimer de nouveau). Le contenu qu'il a publié reste en place, à la charge
   de la modération s'il est indésirable.
@@ -109,11 +114,12 @@ pour un résultat.
 |---|---|---|
 | `tri=votes\|récent` | `/devoirs` | **`votes` par défaut** : votes décroissants, puis `crééÀ` décroissants ; `récent` : `crééÀ` décroissant |
 | `matière=…` | `/devoirs` | filtre exact sur la matière, casse et accents ignorés |
-| `date=AAAA-MM-JJ` | `/edt/problemes`, `/edt/corrections` | filtre exact sur la date concernée |
+| `date=AAAA-MM-JJ` | `/edt/problemes`, `/edt/corrections`, `/evenements` | filtre exact sur la date concernée |
+| `categorie=…` | `/evenements` | filtre exact sur la catégorie, casse et accents ignorés (`Réunion` = `reunion`) |
 | `etat=ouvert\|résolu` | `/edt/problemes` | `résolu` = au moins une correction rattachée au signalement (état déduit, jamais stocké) |
 | `problèmeId=…` | `/edt/corrections` | ne renvoie que les corrections d'un signalement |
-| `depuis=<époque>` | les trois | ne renvoie que les nouveautés ; millisecondes, ou secondes si la valeur est plus petite que 10¹¹ |
-| `limite=…&offset=…` | les trois | pagination, `limite` par défaut **50** (maximum 500), `offset` à 0 |
+| `depuis=<époque>` | `/devoirs`, `/edt/problemes`, `/edt/corrections`, `/evenements` | ne renvoie que les nouveautés ; millisecondes, ou secondes si la valeur est plus petite que 10¹¹ |
+| `limite=…&offset=…` | `/devoirs`, `/edt/problemes`, `/edt/corrections`, `/evenements` | pagination, `limite` par défaut **50** (maximum 500), `offset` à 0 |
 
 Chaque réponse porte l'en-tête **`X-Total-Count`** : nombre d'éléments après
 filtres mais **avant** pagination — de quoi afficher « 12 résultats, page 1
@@ -121,12 +127,63 @@ sur 1 » sans rappeler la liste. Les listes sont toujours triées, jamais dans
 l'ordre d'insertion brut : les votes ont donc un effet visible sur
 l'affichage.
 
+`GET /evenements` est une **liste publique** comme les autres (aucun jeton
+requis) : elle est triée par **date croissante** puis par identifiant — l'ordre
+du calendrier — et chaque entrée porte `id`, `auteurId`, `titre`,
+`description`, `categorie`, `date` et `creeA`, jamais le jeton de l'auteur.
+
 ```
 GET /devoirs?tri=votes&matière=SVT&limite=20&offset=0
 GET /devoirs?depuis=1790000000000        → uniquement les nouveautés
 GET /edt/problemes?date=2026-09-28&etat=ouvert
 GET /edt/corrections?problèmeId=42
+GET /evenements?categorie=Réunion&date=2027-01-15
 ```
+
+## Événements communautaires
+
+`POST /evenements` (jeton requis, même authentification que `POST /devoirs`)
+publie un événement :
+
+```json
+{"titre":"Réunion parents-professeurs","description":"Salle polyvalente",
+ "categorie":"Réunion","date":"2027-01-15"}
+```
+
+- `titre` obligatoire (≤ 120 caractères), `date` obligatoire au format
+  `AAAA-MM-JJ` (date réelle : `2027-02-30` est refusé) ;
+- `description` facultative (≤ 1000 caractères, vide par défaut),
+  `categorie` facultative (≤ 40 caractères, **`Autre`** par défaut) ;
+- `400` si un champ est invalide, `413` si le corps dépasse **10 Ko** ;
+- réponse `201` : l'objet public de l'événement.
+
+`DELETE /evenements/{id}` est réservé à l'auteur ou à la modération.
+
+## Relais de décisions JEV : `POST /ia/decisions`
+
+Route **publique** (aucun jeton utilisateur) : c'est un simple relais vers
+`https://iajev.com/api/v1/decisions/run`. Le serveur transmet le **corps JSON
+brut** (limité à **10 Ko**, `413` au-delà) avec `Authorization: Bearer
+$JEV_API_KEY`, `Content-Type: application/json` et `Accept: application/json`,
+délai maximal **15 s**.
+
+- Si `JEV_API_KEY` est absente ou vide : `503` avec
+  `{"erreur":"JEV_API_KEY non configurée"}`.
+- Réponse upstream 2xx en JSON : statut et corps renvoyés **tels quels**.
+- Réponse upstream non 2xx : `502` avec
+  `{"erreur":"service JEV a répondu <statut>"}` ; service injoignable ou
+  réponse non JSON : `502` également.
+- La clé et le corps ne sont **jamais journalisés**.
+
+La clé se règle dans `/etc/gws/gws.env` sur le serveur :
+
+```bash
+echo 'JEV_API_KEY=sk-votre-cle' >> /etc/gws/gws.env
+systemctl restart gws-community-server
+```
+
+Sans cette variable, le relais répond `503` mais le reste du serveur
+fonctionne normalement.
 
 ## Mentions
 
@@ -176,6 +233,10 @@ confidentialité, à afficher avant la première écriture :
 | DELETE | `/edt/corrections/{id}` | auteur ou modération | — |
 | GET | `/signalements` | — | — (sans `auteur`) |
 | POST | `/signalements` | jeton | `{"cible","cibleId","raison"}` |
+| GET | `/evenements` | — | — (`?categorie`, `?date`, `?depuis`, `?limite`, `?offset`, `X-Total-Count`, sans `auteur` ; tri date croissante puis id) |
+| POST | `/evenements` | jeton | `{"titre","description"?,"categorie"?,"date"}` (`categorie` défaut `Autre`, `titre` ≤ 120, `description` ≤ 1000, `date` AAAA-MM-JJ) |
+| DELETE | `/evenements/{id}` | auteur ou modération | — |
+| POST | `/ia/decisions` | — (clé `JEV_API_KEY` côté serveur) | corps JSON brut relayé à `https://iajev.com/api/v1/decisions/run` (≤ 10 Ko ; `503` sans clé, `502` si l'upstream échoue) |
 
 ## Stockage : base SQLite
 
@@ -198,7 +259,8 @@ déploiement VPS / systemd décrit plus bas.
   impossible : …`) et **laissé en place** : jamais de perte silencieuse.
 - **Tables** : `comptes`, `devoirs`, `votes` (clé composée
   `devoir_id, jeton` — un vote par jeton et par devoir), `problemes`,
-  `corrections`, `signalements`.
+  `corrections`, `signalements`, `evenements` (`id`, `auteur`, `titre`,
+  `description`, `categorie`, `categorie_norm`, `date`, `cree_a`).
 
 ## Lancer
 
@@ -217,7 +279,9 @@ contenu ; sans cette variable, aucun jeton n'a ce droit),
 voir **CORS** ; sans cette variable, aucune origine externe n'est admise),
 `GWS_CONTACT` (contact affiché dans la section « Éditeur » des `GET /mentions`
 — recommandé en production, faute de quoi la notice ne donne aucun moyen de
-contact).
+contact),
+`JEV_API_KEY` (clé du service `iajev.com` utilisée par le relais
+`POST /ia/decisions` ; sans elle le relais répond `503`).
 
 ## Déploiement
 
@@ -285,6 +349,8 @@ Ce que fait l'installateur :
 - crée l'utilisateur `gws`, `/etc/gws/gws.env` (mode 600) avec un jeton de
   modération `GWS_ADMIN_TOKEN` généré à la première exécution, et les
   données dans `/var/lib/gws/communaute.json` ;
+  pour activer le relais JEV, ajouter `JEV_API_KEY=…` dans
+  `/etc/gws/gws.env` puis `systemctl restart gws-community-server` ;
 - installe et démarre `gws-community-server.service` (durcissement systemd :
   `ProtectSystem=strict`, `NoNewPrivileges`, capacités vidées), puis attend
   `GET /health` → 200 avant de résumer.

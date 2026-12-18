@@ -1,8 +1,16 @@
 package school.greenwood.community
 
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.time.Duration
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.call
@@ -271,6 +279,53 @@ data class Problème(
 @Serializable
 data class ProblèmeEntrée(val description: String, val date: String)
 
+// — Événements communautaires ------------------------------------------------
+
+/** Catégorie attribuée à un événement qui n'en précise pas. */
+const val CATÉGORIE_PAR_DÉFAUT = "Autre"
+
+/** Événement communautaire (réunion, sortie, conseil de classe…). Le titre
+ *  est borné à 120 caractères, la description à 1000, la catégorie à 40. */
+@Serializable
+data class Événement(
+    val id: Long,
+    val auteur: String,
+    val titre: String,
+    val description: String = "",
+    val catégorie: String = CATÉGORIE_PAR_DÉFAUT,
+    val date: String,            // date de l'événement (AAAA-MM-JJ)
+    val crééÀ: Long,
+)
+
+/** Vue publique d'un événement : le jeton de l'auteur n'en fait jamais
+ *  partie, seul son identifiant pseudonyme y figure. Les noms des champs
+ *  suivent ceux de l'API (`categorie`, `creeA`), sans accent. */
+@Serializable
+data class ÉvénementPublic(
+    val id: Long,
+    val auteurId: String,
+    val titre: String,
+    val description: String,
+    val categorie: String,
+    val date: String,
+    val creeA: Long,
+)
+
+fun Événement.public() =
+    ÉvénementPublic(id, auteurId(auteur), titre, description, catégorie, date, crééÀ)
+
+@Serializable
+data class ÉvénementEntrée(
+    val titre: String,
+    val description: String? = null,
+    val categorie: String? = null,
+    val date: String,
+)
+
+/** Corps d'erreur du relais JEV, tel que le client l'attend : `{"erreur":…}`. */
+@Serializable
+data class ErreurJev(val erreur: String)
+
 /** États d'un signalement d'emploi du temps, sans accent comme les routes. */
 const val ÉTAT_OUVERT = "ouvert"
 const val ÉTAT_RÉSOLU = "résolu"
@@ -372,6 +427,11 @@ private val now: Long get() = System.currentTimeMillis()
  *  ne doit jamais retenir en mémoire un corps qu'il va rejeter. */
 const val TAILLE_CORPS_MAXIMALE = 10 * 1024
 
+/** Service de décisions JEV : le serveur relaie le corps brut, avec sa propre
+ *  clé « JEV_API_KEY », sans jamais exposer celle-ci au client. */
+const val URL_JEV_PAR_DÉFAUT = "https://iajev.com/api/v1/decisions/run"
+private const val DÉLAI_JEV_MS = 15_000L
+
 /** Seuils de limitation de débit, surchargeables dans les tests. */
 data class Limites(
     val écritureParJeton: Int = 30,      // écritures / minute / jeton
@@ -461,6 +521,12 @@ private fun io.ktor.server.routing.RoutingCall.entierOptionnel(
     return valeur
 }
 
+/** Date ISO `AAAA-MM-JJ` réellement existante (2027-02-30 est refusée). */
+private val FORMAT_DATE = Regex("""\d{4}-\d{2}-\d{2}""")
+
+fun dateValide(valeur: String): Boolean =
+    FORMAT_DATE.matches(valeur) && runCatching { java.time.LocalDate.parse(valeur) }.isSuccess
+
 /** `?depuis=` : époque en millisecondes ; une valeur plus petite que 10^11 —
  *  atteinte en secondes jusqu'en 5138, en millisecondes seulement depuis
  *  mars 1973 — est prise pour des secondes. */
@@ -472,8 +538,16 @@ fun Application.module(
     jetonAdmin: String? = System.getenv("GWS_ADMIN_TOKEN"),
     limites: Limites = Limites(),
     origines: Collection<String> = originesAutorisées(),
+    jevApiKey: String? = System.getenv("JEV_API_KEY"),
+    jevUrl: String = URL_JEV_PAR_DÉFAUT,
 ) {
     install(ContentNegotiation) { json() }
+
+    // Client HTTP du relais JEV : délai de connexion borné, comme le délai
+    // de réponse de chaque requête (15 s au total).
+    val clientJev: HttpClient = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofMillis(DÉLAI_JEV_MS))
+        .build()
 
     // Un paramètre de requête mal formé (`?limite=vingt`) ne doit pas
     // déclencher une 500 : la route l'abandonne en lançant ParamètreInvalide.
@@ -534,6 +608,45 @@ fun Application.module(
     routing {
         get("/health") { call.respondText("OK") }
 
+        // Relais des décisions JEV : route publique (aucun jeton utilisateur),
+        // le serveur porte sa propre clé « JEV_API_KEY ». Le corps est borné à
+        // 10 Ko et relayé tel quel ; ni la clé ni le corps ne sont journalisés.
+        post("/ia/decisions") {
+            if (jevApiKey.isNullOrBlank()) {
+                return@post call.respond(HttpStatusCode.ServiceUnavailable, ErreurJev("JEV_API_KEY non configurée"))
+            }
+            val corps = call.lireCorpsBrut() ?: return@post
+            val réponse = try {
+                val requête = HttpRequest.newBuilder(URI.create(jevUrl))
+                    .timeout(Duration.ofMillis(DÉLAI_JEV_MS))
+                    .header("Authorization", "Bearer ${jevApiKey.orEmpty()}")
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(corps))
+                    .build()
+                withContext(Dispatchers.IO) {
+                    clientJev.send(requête, HttpResponse.BodyHandlers.ofString())
+                }
+            } catch (e: Exception) {
+                return@post call.respond(
+                    HttpStatusCode.BadGateway,
+                    ErreurJev("service JEV injoignable (${e.javaClass.simpleName})"),
+                )
+            }
+            val statut = réponse.statusCode()
+            val texte = réponse.body().orEmpty()
+            val jsonValide = runCatching { Json.parseToJsonElement(texte) }.isSuccess
+            when {
+                statut in 200..299 && jsonValide ->
+                    call.respondText(texte, ContentType.Application.Json, HttpStatusCode.fromValue(statut))
+                statut in 200..299 ->
+                    call.respond(HttpStatusCode.BadGateway,
+                        ErreurJev("réponse non JSON du service JEV (statut $statut)"))
+                else ->
+                    call.respond(HttpStatusCode.BadGateway, ErreurJev("service JEV a répondu $statut"))
+            }
+        }
+
         // Mentions légales et politique de confidentialité : publiques, afin
         // que chaque client affiche la notice courante avant la première
         // écriture (la version renvoyée par POST /compte invalide son cache).
@@ -554,6 +667,23 @@ fun Application.module(
             val (page, total) = stockage.devoirs(matière, depuis, tri, offset, limite)
             call.response.header(HttpHeaders.XTotalCount, total.toString())
             call.respond(page.map { it.public(stockage.piècesJointes(it.id)) })
+        }
+
+        // Événements communautaires — liste publique triée par date croissante
+        // puis par identifiant ; filtres délégués à SQLite, jamais le jeton.
+        get("/evenements") {
+            val catégorie = call.paramètre("categorie", "catégorie")
+            val date = call.paramètre("date")
+            if (date != null && !dateValide(date)) {
+                throw ParamètreInvalide("date doit être au format AAAA-MM-JJ")
+            }
+            val depuis = call.entierOptionnel("depuis")?.enMillisecondes()
+            val limite = call.entier("limite", défaut = LIMITE_PAR_DÉFAUT, min = 1, max = LIMITE_MAXIMALE)
+            val offset = call.entier("offset", défaut = 0)
+
+            val (page, total) = stockage.événements(catégorie, date, depuis, offset, limite)
+            call.response.header(HttpHeaders.XTotalCount, total.toString())
+            call.respond(page.map { it.public() })
         }
 
         // Signalements d'emploi du temps — filtrables par date et par état ;
@@ -635,6 +765,48 @@ fun Application.module(
                     stockage.ajouterDevoir(devoir)
                     call.respond(HttpStatusCode.Created, devoir.public(stockage.piècesJointes(devoir.id)))
                 }
+                post("/evenements") {
+                    val jeton = call.jetonÉcriture(stockage, jetonAdmin) ?: return@post
+                    val entrée = call.recevoirÉcriture<ÉvénementEntrée>() ?: return@post
+                    val titre = entrée.titre.trim()
+                    if (titre.isBlank()) {
+                        return@post call.respond(HttpStatusCode.BadRequest, "titre obligatoire")
+                    }
+                    if (titre.length > 120) {
+                        return@post call.respond(HttpStatusCode.BadRequest, "titre limité à 120 caractères")
+                    }
+                    val description = entrée.description ?: ""
+                    if (description.length > 1000) {
+                        return@post call.respond(HttpStatusCode.BadRequest, "description limitée à 1000 caractères")
+                    }
+                    val catégorie = entrée.categorie?.trim()?.takeIf { it.isNotEmpty() } ?: CATÉGORIE_PAR_DÉFAUT
+                    if (catégorie.length > 40) {
+                        return@post call.respond(HttpStatusCode.BadRequest, "categorie limitée à 40 caractères")
+                    }
+                    if (!dateValide(entrée.date)) {
+                        return@post call.respond(HttpStatusCode.BadRequest, "date doit être au format AAAA-MM-JJ")
+                    }
+                    val événement = Événement(
+                        id = stockage.id(), auteur = jeton, titre = titre, description = description,
+                        catégorie = catégorie, date = entrée.date, crééÀ = now,
+                    )
+                    stockage.ajouterÉvénement(événement)
+                    call.respond(HttpStatusCode.Created, événement.public())
+                }
+                // Suppression : réservée à l'auteur ou à la modération.
+                delete("/evenements/{id}") {
+                    val jeton = call.jetonÉcriture(stockage, jetonAdmin) ?: return@delete
+                    val id = call.parameters["id"]?.toLongOrNull()
+                        ?: return@delete call.respond(HttpStatusCode.BadRequest, "id invalide")
+                    val événement = stockage.événement(id)
+                        ?: return@delete call.respond(HttpStatusCode.NotFound, "événement introuvable")
+                    if (!peutSupprimer(événement.auteur, jeton, jetonAdmin)) {
+                        return@delete call.respond(HttpStatusCode.Forbidden, "seul l'auteur ou la modération peut supprimer cet événement")
+                    }
+                    stockage.supprimerÉvénement(id)
+                    call.respond(HttpStatusCode.NoContent)
+                }
+
                 post("/devoirs/{id}/pieces-jointes") {
                     val jeton = call.jetonÉcriture(stockage, jetonAdmin) ?: return@post
                     val id = call.parameters["id"]?.toLongOrNull()
@@ -842,6 +1014,23 @@ private suspend inline fun <reified T : Any> io.ktor.server.routing.RoutingCall.
         respond(HttpStatusCode.BadRequest, "corps JSON invalide")
         null
     }
+}
+
+/** Lit le corps brut d'une requête, borné à [TAILLE_CORPS_MAXIMALE] octets.
+ *  Au-delà, répond 413 et renvoie null : l'appelant abandonne alors la route.
+ *  Le corps n'est pas journalisé. */
+private suspend fun io.ktor.server.routing.RoutingCall.lireCorpsBrut(): ByteArray? {
+    val déclarée = request.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+    if (déclarée != null && déclarée > TAILLE_CORPS_MAXIMALE) {
+        respond(HttpStatusCode.PayloadTooLarge, "corps limité à 10 Ko")
+        return null
+    }
+    val lu = receiveChannel().readRemaining(TAILLE_CORPS_MAXIMALE + 1L).readByteArray()
+    if (lu.size > TAILLE_CORPS_MAXIMALE) {
+        respond(HttpStatusCode.PayloadTooLarge, "corps limité à 10 Ko")
+        return null
+    }
+    return lu
 }
 
 /** True si le jeton est celui de la modération (« GWS_ADMIN_TOKEN »). */
