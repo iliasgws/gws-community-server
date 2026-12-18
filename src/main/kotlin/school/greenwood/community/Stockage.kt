@@ -111,12 +111,23 @@ CREATE TABLE IF NOT EXISTS signalements (
     cree_a INTEGER NOT NULL,
     UNIQUE (auteur, cible, cible_id)
 );
+CREATE TABLE IF NOT EXISTS evenements (
+    id INTEGER PRIMARY KEY,
+    auteur TEXT NOT NULL,
+    titre TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    categorie TEXT NOT NULL DEFAULT 'Autre',
+    categorie_norm TEXT NOT NULL,
+    date TEXT NOT NULL,
+    cree_a INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS identifiants (
     nom TEXT PRIMARY KEY,
     valeur INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_devoirs_tri ON devoirs (votes, cree_a);
 CREATE INDEX IF NOT EXISTS idx_corrections_probleme ON corrections (probleme_id);
+CREATE INDEX IF NOT EXISTS idx_evenements_date ON evenements (date, id);
 """
 
 /** État complet de la communauté : comptes, devoirs, votes, signalements
@@ -554,6 +565,84 @@ class Stockage(fichier: File) {
         supprimé
     }
 
+    // — Événements communautaires ------------------------------------------
+
+    fun ajouterÉvénement(événement: Événement) {
+        écriture {
+            prepareStatement(
+                "INSERT INTO evenements(id, auteur, titre, description, categorie, " +
+                    "categorie_norm, date, cree_a) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            ).use {
+                it.setLong(1, événement.id)
+                it.setString(2, événement.auteur)
+                it.setString(3, événement.titre)
+                it.setString(4, événement.description)
+                it.setString(5, événement.catégorie)
+                it.setString(6, événement.catégorie.normalisé())
+                it.setString(7, événement.date)
+                it.setLong(8, événement.crééÀ)
+                it.executeUpdate()
+            }
+        }
+    }
+
+    fun événement(id: Long): Événement? = connection {
+        prepareStatement(
+            "SELECT id, auteur, titre, description, categorie, date, cree_a " +
+                "FROM evenements WHERE id = ?",
+        ).use {
+            it.setLong(1, id)
+            it.executeQuery().use { r -> if (r.next()) r.événement() else null }
+        }
+    }
+
+    /** Page d'événements : filtre par catégorie (sans casse ni accent), par
+     *  date exacte et par nouveautés ; tri par date croissante puis par
+     *  identifiant, l'ordre du calendrier. */
+    fun événements(
+        catégorie: String?,
+        date: String?,
+        depuis: Long?,
+        offset: Int,
+        limite: Int,
+    ): Page<Événement> = connection {
+        val conditions = mutableListOf<String>()
+        val valeurs = mutableListOf<Any>()
+        if (catégorie != null) {
+            conditions += "categorie_norm = ?"
+            valeurs += catégorie.normalisé()
+        }
+        if (date != null) {
+            conditions += "date = ?"
+            valeurs += date
+        }
+        if (depuis != null) {
+            conditions += "cree_a >= ?"
+            valeurs += depuis
+        }
+        val filtre = conditions.clauses()
+        val total = prepareStatement("SELECT COUNT(*) FROM evenements$filtre").use {
+            it.liaisons(valeurs)
+            it.executeQuery().use { r -> r.next(); r.getInt(1) }
+        }
+        val page = prepareStatement(
+            "SELECT id, auteur, titre, description, categorie, date, cree_a " +
+                "FROM evenements$filtre ORDER BY date ASC, id ASC LIMIT ? OFFSET ?",
+        ).use {
+            it.liaisons(valeurs + limite + offset)
+            it.executeQuery().use { r -> buildList { while (r.next()) add(r.événement()) } }
+        }
+        Page(page, total)
+    }
+
+    /** Suppression physique d'un événement. Renvoie false s'il est absent. */
+    fun supprimerÉvénement(id: Long): Boolean = écriture {
+        prepareStatement("DELETE FROM evenements WHERE id = ?").use {
+            it.setLong(1, id)
+            it.executeUpdate() > 0
+        }
+    }
+
     // — Signalements d'abus -------------------------------------------------
 
     /** Enregistre un signalement ; renvoie null s'il existe déjà pour ce couple
@@ -627,7 +716,7 @@ class Stockage(fichier: File) {
 
     /** La base ne contient encore aucune ligne. */
     private fun vide(): Boolean = connection {
-        listOf("comptes", "devoirs", "problemes", "corrections", "signalements").all { table ->
+        listOf("comptes", "devoirs", "problemes", "corrections", "signalements", "evenements").all { table ->
             createStatement().use { st ->
                 st.executeQuery("SELECT COUNT(*) FROM $table").use { r -> r.next(); r.getInt(1) == 0 }
             }
@@ -741,6 +830,11 @@ class Stockage(fichier: File) {
     private fun ResultSet.signalement() = Signalement(
         getLong("id"), getString("auteur"), getString("cible"), getLong("cible_id"),
         getString("raison"), getLong("cree_a"),
+    )
+
+    private fun ResultSet.événement() = Événement(
+        getLong("id"), getString("auteur"), getString("titre"), getString("description"),
+        getString("categorie"), getString("date"), getLong("cree_a"),
     )
 
     private companion object {
