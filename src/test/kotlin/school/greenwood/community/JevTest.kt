@@ -52,7 +52,7 @@ class JevTest {
                 setBody("""{"question":"test"}""")
             }
             assertEquals(HttpStatusCode.ServiceUnavailable, rep.status, "clé=$clé")
-            assertTrue(rep.bodyAsText().contains(""""erreur":"JEV_API_KEY non configurée""""), rep.bodyAsText())
+            assertTrue(rep.bodyAsText().contains(""""erreur":"OPENCODE_API_KEY non configurée""""), rep.bodyAsText())
         }
     }
 

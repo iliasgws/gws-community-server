@@ -13,8 +13,10 @@ l'API Boti de l'école. Il héberge les contributions des parents et élèves :
   pour qu'un modérateur le retire.
 - **Événements communautaires** — réunions, sorties, conseils de classe…
   liste **publique** (comme les devoirs) filtrable par catégorie et par date.
-- **Relais de décisions JEV** — `POST /ia/decisions` transmet une demande au
-  service `iajev.com` avec la clé `JEV_API_KEY` du serveur (voir plus bas).
+- **Relais de décisions JEV** — `POST /ia/decisions` traduit une demande pour
+  OpenCode Go (Jev / System One) avec la clé `OPENCODE_API_KEY` du serveur
+  (voir plus bas). L'ancien relais `iajev.com` reste disponible avec
+  `JEV_API_KEY`.
 
 ## Authentification : jeton de mots
 
@@ -161,29 +163,26 @@ publie un événement :
 
 ## Relais de décisions JEV : `POST /ia/decisions`
 
-Route **publique** (aucun jeton utilisateur) : c'est un simple relais vers
-`https://iajev.com/api/v1/decisions/run`. Le serveur transmet le **corps JSON
-brut** (limité à **10 Ko**, `413` au-delà) avec `Authorization: Bearer
-$JEV_API_KEY`, `Content-Type: application/json` et `Accept: application/json`,
-délai maximal **15 s**.
-
-- Si `JEV_API_KEY` est absente ou vide : `503` avec
-  `{"erreur":"JEV_API_KEY non configurée"}`.
-- Réponse upstream 2xx en JSON : statut et corps renvoyés **tels quels**.
-- Réponse upstream non 2xx : `502` avec
-  `{"erreur":"service JEV a répondu <statut>"}` ; service injoignable ou
-  réponse non JSON : `502` également.
-- La clé et le corps ne sont **jamais journalisés**.
+Route **publique** (aucun jeton utilisateur). Par défaut, le serveur appelle
+OpenCode Go : `https://opencode.ai/inference/go/systemone/v1/systemone`
+(modèle `jev-1.14`, surchargeable avec `OPENCODE_JEV_MODEL`). L'app envoie
+`{"state":…,"question":…,"choices":[…]}`, le serveur construit une question
+System One de type `choice` puis renvoie
+`{"label":…,"confidence":…,"probabilities":{…}}`.
 
 La clé se règle dans `/etc/gws/gws.env` sur le serveur :
 
 ```bash
-echo 'JEV_API_KEY=sk-votre-cle' >> /etc/gws/gws.env
+echo 'OPENCODE_API_KEY=oc_sk_...' >> /etc/gws/gws.env
 systemctl restart gws-community-server
 ```
 
-Sans cette variable, le relais répond `503` mais le reste du serveur
-fonctionne normalement.
+Sans `OPENCODE_API_KEY`, le serveur peut encore relayer le corps Jev brut vers
+`https://iajev.com/api/v1/decisions/run` avec `JEV_API_KEY` ; sans aucune des
+deux clés, la route répond `503` avec
+`{"erreur":"OPENCODE_API_KEY non configurée"}`. Le corps est limité à **10 Ko**
+(`413` au-delà). Une erreur upstream est traduite en `502`, sans jamais
+exposer la clé.
 
 ## Mentions
 
@@ -236,7 +235,7 @@ confidentialité, à afficher avant la première écriture :
 | GET | `/evenements` | — | — (`?categorie`, `?date`, `?depuis`, `?limite`, `?offset`, `X-Total-Count`, sans `auteur` ; tri date croissante puis id) |
 | POST | `/evenements` | jeton | `{"titre","description"?,"categorie"?,"date"}` (`categorie` défaut `Autre`, `titre` ≤ 120, `description` ≤ 1000, `date` AAAA-MM-JJ) |
 | DELETE | `/evenements/{id}` | auteur ou modération | — |
-| POST | `/ia/decisions` | — (clé `JEV_API_KEY` côté serveur) | corps JSON brut relayé à `https://iajev.com/api/v1/decisions/run` (≤ 10 Ko ; `503` sans clé, `502` si l'upstream échoue) |
+| POST | `/ia/decisions` | — (clé `OPENCODE_API_KEY` côté serveur) | décision Jev via OpenCode Go System One (≤ 10 Ko ; `503` sans clé, `502` si l'upstream échoue) |
 
 ## Stockage : base SQLite
 
@@ -280,8 +279,10 @@ voir **CORS** ; sans cette variable, aucune origine externe n'est admise),
 `GWS_CONTACT` (contact affiché dans la section « Éditeur » des `GET /mentions`
 — recommandé en production, faute de quoi la notice ne donne aucun moyen de
 contact),
-`JEV_API_KEY` (clé du service `iajev.com` utilisée par le relais
-`POST /ia/decisions` ; sans elle le relais répond `503`).
+`OPENCODE_API_KEY` (clé OpenCode Go utilisée par le relais Jev
+`POST /ia/decisions` ; sans elle le relais répond `503`), et facultativement
+`OPENCODE_JEV_MODEL` (défaut `jev-1.14`). `JEV_API_KEY` reste acceptée pour
+l'ancien relais `iajev.com`.
 
 ## Déploiement
 
@@ -349,7 +350,7 @@ Ce que fait l'installateur :
 - crée l'utilisateur `gws`, `/etc/gws/gws.env` (mode 600) avec un jeton de
   modération `GWS_ADMIN_TOKEN` généré à la première exécution, et les
   données dans `/var/lib/gws/communaute.json` ;
-  pour activer le relais JEV, ajouter `JEV_API_KEY=…` dans
+  pour activer le relais JEV, ajouter `OPENCODE_API_KEY=…` dans
   `/etc/gws/gws.env` puis `systemctl restart gws-community-server` ;
 - installe et démarre `gws-community-server.service` (durcissement systemd :
   `ProtectSystem=strict`, `NoNewPrivileges`, capacités vidées), puis attend

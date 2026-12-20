@@ -42,6 +42,14 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -430,7 +438,51 @@ const val TAILLE_CORPS_MAXIMALE = 10 * 1024
 /** Service de décisions JEV : le serveur relaie le corps brut, avec sa propre
  *  clé « JEV_API_KEY », sans jamais exposer celle-ci au client. */
 const val URL_JEV_PAR_DÉFAUT = "https://iajev.com/api/v1/decisions/run"
+const val URL_OPENCODE_JEV_PAR_DÉFAUT = "https://opencode.ai/inference/go/systemone/v1/systemone"
+const val MODÈLE_OPENCODE_JEV_PAR_DÉFAUT = "jev-1.14"
 private const val DÉLAI_JEV_MS = 15_000L
+
+/** Traduit la requête de l'app (`state`, `question`, `choices`) au format
+ *  System One d'OpenCode Go (question de type `choice`). */
+internal fun corpsOpenCodeJev(corps: ByteArray, modèle: String): String? {
+    val racine = runCatching { Json.parseToJsonElement(corps.decodeToString()).jsonObject }.getOrNull() ?: return null
+    val état = racine["state"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+    val question = racine["question"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        ?: "Choisis la meilleure option."
+    val choix = (racine["choices"] as? JsonArray)
+        ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { c -> c.isNotBlank() } }
+        .orEmpty()
+    if (choix.size < 2) return null
+    val critères = buildJsonObject { choix.forEach { put(it, JsonPrimitive(it)) } }
+    return buildJsonObject {
+        put("model", JsonPrimitive(modèle))
+        put("state", JsonPrimitive(état))
+        put("questions", buildJsonObject {
+            put("decision", buildJsonObject {
+                put("type", JsonPrimitive("choice"))
+                put("instructions", JsonPrimitive(question))
+                put("criteria", critères)
+            })
+        })
+    }.toString()
+}
+
+/** Traduit la réponse System One (`answers.decision`) vers le format attendu
+ *  par l'app (`label`, `confidence`, `probabilities`). */
+internal fun réponseOpenCodeJev(texte: String): String? {
+    val racine = runCatching { Json.parseToJsonElement(texte).jsonObject }.getOrNull() ?: return null
+    val décision = (racine["answers"] as? JsonObject)?.get("decision")?.jsonObject ?: return null
+    val choix = décision["choice"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+    val probabilités = décision["probabilities"] as? JsonObject
+    val confiance = décision["confidence"]?.jsonPrimitive?.doubleOrNull
+        ?: probabilités?.get(choix)?.jsonPrimitive?.doubleOrNull
+        ?: 0.0
+    return buildJsonObject {
+        put("label", JsonPrimitive(choix))
+        put("confidence", JsonPrimitive(confiance))
+        if (probabilités != null) put("probabilities", probabilités)
+    }.toString()
+}
 
 /** Seuils de limitation de débit, surchargeables dans les tests. */
 data class Limites(
@@ -540,6 +592,9 @@ fun Application.module(
     origines: Collection<String> = originesAutorisées(),
     jevApiKey: String? = System.getenv("JEV_API_KEY"),
     jevUrl: String = URL_JEV_PAR_DÉFAUT,
+    opencodeApiKey: String? = System.getenv("OPENCODE_API_KEY"),
+    opencodeJevUrl: String = URL_OPENCODE_JEV_PAR_DÉFAUT,
+    opencodeJevModel: String = System.getenv("OPENCODE_JEV_MODEL") ?: MODÈLE_OPENCODE_JEV_PAR_DÉFAUT,
 ) {
     install(ContentNegotiation) { json() }
 
@@ -609,20 +664,38 @@ fun Application.module(
         get("/health") { call.respondText("OK") }
 
         // Relais des décisions JEV : route publique (aucun jeton utilisateur),
-        // le serveur porte sa propre clé « JEV_API_KEY ». Le corps est borné à
-        // 10 Ko et relayé tel quel ; ni la clé ni le corps ne sont journalisés.
+        // le serveur porte sa propre clé. OpenCode Go (System One) est utilisé
+        // quand OPENCODE_API_KEY est configurée ; sinon l'ancien relais iajev.com
+        // reste disponible avec JEV_API_KEY. Le corps est borné à 10 Ko ; ni la
+        // clé ni le corps ne sont journalisés.
         post("/ia/decisions") {
-            if (jevApiKey.isNullOrBlank()) {
-                return@post call.respond(HttpStatusCode.ServiceUnavailable, ErreurJev("JEV_API_KEY non configurée"))
+            if (opencodeApiKey.isNullOrBlank() && jevApiKey.isNullOrBlank()) {
+                return@post call.respond(HttpStatusCode.ServiceUnavailable, ErreurJev("OPENCODE_API_KEY non configurée"))
             }
             val corps = call.lireCorpsBrut() ?: return@post
+            val depuisOpenCode = !opencodeApiKey.isNullOrBlank()
+            val urlAppel: String
+            val cléAppel: String
+            val corpsAppel: ByteArray
+            if (depuisOpenCode) {
+                val traduit = corpsOpenCodeJev(corps, opencodeJevModel)
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, ErreurJev("corps de décision invalide"))
+                urlAppel = opencodeJevUrl
+                cléAppel = opencodeApiKey.orEmpty()
+                corpsAppel = traduit.encodeToByteArray()
+            } else {
+                urlAppel = jevUrl
+                cléAppel = jevApiKey.orEmpty()
+                corpsAppel = corps
+            }
             val réponse = try {
-                val requête = HttpRequest.newBuilder(URI.create(jevUrl))
+                val requête = HttpRequest.newBuilder(URI.create(urlAppel))
                     .timeout(Duration.ofMillis(DÉLAI_JEV_MS))
-                    .header("Authorization", "Bearer ${jevApiKey.orEmpty()}")
+                    .header("Authorization", "Bearer $cléAppel")
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofByteArray(corps))
+                    .header("User-Agent", "gws-community-server/0.1.0")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(corpsAppel))
                     .build()
                 withContext(Dispatchers.IO) {
                     clientJev.send(requête, HttpResponse.BodyHandlers.ofString())
@@ -635,6 +708,17 @@ fun Application.module(
             }
             val statut = réponse.statusCode()
             val texte = réponse.body().orEmpty()
+            if (depuisOpenCode) {
+                if (statut !in 200..299) {
+                    return@post call.respond(HttpStatusCode.BadGateway, ErreurJev("service JEV a répondu $statut"))
+                }
+                val simplifiée = réponseOpenCodeJev(texte)
+                    ?: return@post call.respond(
+                        HttpStatusCode.BadGateway,
+                        ErreurJev("réponse invalide du service JEV (statut $statut)"),
+                    )
+                return@post call.respondText(simplifiée, ContentType.Application.Json, HttpStatusCode.OK)
+            }
             val jsonValide = runCatching { Json.parseToJsonElement(texte) }.isSuccess
             when {
                 statut in 200..299 && jsonValide ->
