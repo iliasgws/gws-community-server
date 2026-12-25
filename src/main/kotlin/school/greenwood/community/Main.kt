@@ -603,6 +603,15 @@ fun Application.module(
     val clientJev: HttpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofMillis(DÉLAI_JEV_MS))
         .build()
+    val decideurJev = DecideurJev(
+        opencodeApiKey = opencodeApiKey,
+        opencodeJevUrl = opencodeJevUrl,
+        opencodeJevModel = opencodeJevModel,
+        jevApiKey = jevApiKey,
+        jevUrl = jevUrl,
+        client = clientJev,
+    )
+    val classifieur = ClassifieurServeur(decideurJev)
 
     // Un paramètre de requête mal formé (`?limite=vingt`) ne doit pas
     // déclencher une 500 : la route l'abandonne en lançant ParamètreInvalide.
@@ -729,6 +738,27 @@ fun Application.module(
                 else ->
                     call.respond(HttpStatusCode.BadGateway, ErreurJev("service JEV a répondu $statut"))
             }
+        }
+
+        // Classification IA côté serveur : l'app envoie des contenus bruts et
+        // reçoit des décisions finales (type/catégorie, confiance, origine,
+        // date). Jev/System One, seuil de confiance, heuristique de repli,
+        // dates et cache vivent ici ; aucune clé ni logique côté client.
+        post("/ia/classer") {
+            val corps = call.lireCorpsBrut(TAILLE_CLASSIFICATION_MAXIMALE) ?: return@post
+            val demande = runCatching {
+                jsonClassification.decodeFromString<DemandeClassification>(corps.decodeToString())
+            }.getOrNull()
+                ?: return@post call.respond(HttpStatusCode.BadRequest, ErreurJev("corps de classification invalide"))
+            if (demande.devoirs.size + demande.evenements.size > LIMITE_ELEMENTS_CLASSIFICATION) {
+                return@post call.respond(HttpStatusCode.BadRequest, ErreurJev("trop d'éléments à classer"))
+            }
+            if (demande.devoirs.any { it.id.isBlank() || it.titre.isBlank() } ||
+                demande.evenements.any { it.id.isBlank() || it.titre.isBlank() }
+            ) {
+                return@post call.respond(HttpStatusCode.BadRequest, ErreurJev("id et titre sont obligatoires"))
+            }
+            call.respond(classifieur.classer(demande))
         }
 
         // Mentions légales et politique de confidentialité : publiques, afin
@@ -1100,18 +1130,21 @@ private suspend inline fun <reified T : Any> io.ktor.server.routing.RoutingCall.
     }
 }
 
-/** Lit le corps brut d'une requête, borné à [TAILLE_CORPS_MAXIMALE] octets.
+/** Lit le corps brut d'une requête, borné à [maximum] octets.
  *  Au-delà, répond 413 et renvoie null : l'appelant abandonne alors la route.
  *  Le corps n'est pas journalisé. */
-private suspend fun io.ktor.server.routing.RoutingCall.lireCorpsBrut(): ByteArray? {
+private suspend fun io.ktor.server.routing.RoutingCall.lireCorpsBrut(
+    maximum: Int = TAILLE_CORPS_MAXIMALE,
+): ByteArray? {
+    val libellé = "corps limité à ${maximum / 1024} Ko"
     val déclarée = request.headers[HttpHeaders.ContentLength]?.toLongOrNull()
-    if (déclarée != null && déclarée > TAILLE_CORPS_MAXIMALE) {
-        respond(HttpStatusCode.PayloadTooLarge, "corps limité à 10 Ko")
+    if (déclarée != null && déclarée > maximum) {
+        respond(HttpStatusCode.PayloadTooLarge, libellé)
         return null
     }
-    val lu = receiveChannel().readRemaining(TAILLE_CORPS_MAXIMALE + 1L).readByteArray()
-    if (lu.size > TAILLE_CORPS_MAXIMALE) {
-        respond(HttpStatusCode.PayloadTooLarge, "corps limité à 10 Ko")
+    val lu = receiveChannel().readRemaining(maximum + 1L).readByteArray()
+    if (lu.size > maximum) {
+        respond(HttpStatusCode.PayloadTooLarge, libellé)
         return null
     }
     return lu

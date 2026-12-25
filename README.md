@@ -13,10 +13,11 @@ l'API Boti de l'école. Il héberge les contributions des parents et élèves :
   pour qu'un modérateur le retire.
 - **Événements communautaires** — réunions, sorties, conseils de classe…
   liste **publique** (comme les devoirs) filtrable par catégorie et par date.
-- **Relais de décisions JEV** — `POST /ia/decisions` traduit une demande pour
-  OpenCode Go (Jev / System One) avec la clé `OPENCODE_API_KEY` du serveur
-  (voir plus bas). L'ancien relais `iajev.com` reste disponible avec
-  `JEV_API_KEY`.
+- **Classification IA côté serveur** — `POST /ia/classer` reçoit des contenus
+  bruts et renvoie les décisions finales (type/catégorie, confiance, origine,
+  date) : Jev via OpenCode Go (clé `OPENCODE_API_KEY` du serveur), seuil de
+  confiance, heuristique de repli, dates et cache vivent ici. L'ancien relais
+  `POST /ia/decisions` reste disponible pour compatibilité.
 
 ## Authentification : jeton de mots
 
@@ -161,14 +162,31 @@ publie un événement :
 
 `DELETE /evenements/{id}` est réservé à l'auteur ou à la modération.
 
-## Relais de décisions JEV : `POST /ia/decisions`
+## Classification IA côté serveur : `POST /ia/classer`
 
-Route **publique** (aucun jeton utilisateur). Par défaut, le serveur appelle
-OpenCode Go : `https://opencode.ai/inference/go/systemone/v1/systemone`
-(modèle `jev-1.14`, surchargeable avec `OPENCODE_JEV_MODEL`). L'app envoie
-`{"state":…,"question":…,"choices":[…]}`, le serveur construit une question
-System One de type `choice` puis renvoie
-`{"label":…,"confidence":…,"probabilities":{…}}`.
+Route **publique** (aucun jeton utilisateur), corps limité à **256 Ko** et
+**300 éléments**. L'app envoie des contenus bruts :
+
+```json
+{"devoirs":[{"id":"o:42","titre":"DS n°3","description":"…","matiere":"Mathématiques"}],
+ "evenements":[{"id":"a:17","titre":"Réunion parents","description":"…","date":null}]}
+```
+
+et reçoit les décisions finales :
+
+```json
+{"devoirs":[{"id":"o:42","type":"Examen","confiance":0.91,"origine":"Jev"}],
+ "evenements":[{"id":"a:17","categorie":"Réunion","confiance":0.9,"date":"2027-01-15","origine":"Jev"}]}
+```
+
+Le serveur appelle OpenCode Go (Jev / System One, modèle `jev-1.14`,
+surchargeable avec `OPENCODE_JEV_MODEL`) avec sa clé `OPENCODE_API_KEY`. Si
+la réponse est valide et que sa confiance atteint **0,75**, elle est retenue
+(`origine: "Jev"`). Sinon — ou sans clé / en cas d'erreur upstream — le
+serveur applique son heuristique déterministe (`origine: "Heuristique"`) et
+extrait les dates. Les appels Jev sont parallélisés (six au plus) et les
+décisions sont mises en cache en mémoire (deux mille entrées). Un corps
+invalide, un `id`/`titre` vide ou plus de 300 éléments répondent `400`.
 
 La clé se règle dans `/etc/gws/gws.env` sur le serveur :
 
@@ -176,6 +194,15 @@ La clé se règle dans `/etc/gws/gws.env` sur le serveur :
 echo 'OPENCODE_API_KEY=oc_sk_...' >> /etc/gws/gws.env
 systemctl restart gws-community-server
 ```
+
+## Ancien relais de décisions JEV : `POST /ia/decisions`
+
+Route **publique** (aucun jeton utilisateur), conservée pour compatibilité.
+Par défaut, le serveur appelle OpenCode Go :
+`https://opencode.ai/inference/go/systemone/v1/systemone` (modèle
+`jev-1.14`, surchargeable avec `OPENCODE_JEV_MODEL`). Le corps est
+`{"state":…,"question":…,"choices":[…]}` et la réponse
+`{"label":…,"confidence":…,"probabilities":{…}}`.
 
 Sans `OPENCODE_API_KEY`, le serveur peut encore relayer le corps Jev brut vers
 `https://iajev.com/api/v1/decisions/run` avec `JEV_API_KEY` ; sans aucune des
@@ -235,7 +262,8 @@ confidentialité, à afficher avant la première écriture :
 | GET | `/evenements` | — | — (`?categorie`, `?date`, `?depuis`, `?limite`, `?offset`, `X-Total-Count`, sans `auteur` ; tri date croissante puis id) |
 | POST | `/evenements` | jeton | `{"titre","description"?,"categorie"?,"date"}` (`categorie` défaut `Autre`, `titre` ≤ 120, `description` ≤ 1000, `date` AAAA-MM-JJ) |
 | DELETE | `/evenements/{id}` | auteur ou modération | — |
-| POST | `/ia/decisions` | — (clé `OPENCODE_API_KEY` côté serveur) | décision Jev via OpenCode Go System One (≤ 10 Ko ; `503` sans clé, `502` si l'upstream échoue) |
+| POST | `/ia/decisions` | — (clé `OPENCODE_API_KEY` côté serveur) | relais Jev brut historique (≤ 10 Ko ; `503` sans clé, `502` si l'upstream échoue) |
+| POST | `/ia/classer` | — (clé `OPENCODE_API_KEY` côté serveur) | classification IA serveur (Jev puis heuristique, dates, cache ; ≤ 256 Ko, 300 éléments) |
 
 ## Stockage : base SQLite
 
@@ -279,8 +307,9 @@ voir **CORS** ; sans cette variable, aucune origine externe n'est admise),
 `GWS_CONTACT` (contact affiché dans la section « Éditeur » des `GET /mentions`
 — recommandé en production, faute de quoi la notice ne donne aucun moyen de
 contact),
-`OPENCODE_API_KEY` (clé OpenCode Go utilisée par le relais Jev
-`POST /ia/decisions` ; sans elle le relais répond `503`), et facultativement
+`OPENCODE_API_KEY` (clé OpenCode Go utilisée par la classification serveur
+`POST /ia/classer` et le relais historique ; le relais `/ia/decisions` répond
+`503` sans clé, `/ia/classer` retombe sur l'heuristique), et facultativement
 `OPENCODE_JEV_MODEL` (défaut `jev-1.14`). `JEV_API_KEY` reste acceptée pour
 l'ancien relais `iajev.com`.
 
